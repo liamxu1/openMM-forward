@@ -1,7 +1,54 @@
 #include "homogenization/Framework.cuh"
+#include <Eigen/Core>
 
 using namespace homo;
 using namespace culib;
+
+
+void exportDisplacementFields(std::shared_ptr<Grid> grid, const std::string& outpath) {
+    int nv_lexi = grid->cellReso[0] * grid->cellReso[1] * grid->cellReso[2];
+    int nv_gs = grid->n_gsvertices();
+
+    // Remove .txt extension from output path if present
+    std::string basepath = outpath;
+    if (basepath.size() > 4 && basepath.substr(basepath.size() - 4) == ".txt") {
+        basepath = basepath.substr(0, basepath.size() - 4);
+    }
+
+    // Get vertex flags to identify fictional/periodic vertices
+    std::vector<VertexFlags> vflags(nv_gs);
+    cudaMemcpy(vflags.data(), grid->vertflag, sizeof(VertexFlags) * nv_gs, cudaMemcpyDeviceToHost);
+
+    // For each of the 6 strain cases
+    for (int i = 0; i < 6; i++) {
+        // Copy displacement data from managed memory to host vectors
+        std::vector<float> u[3];
+        for (int j = 0; j < 3; j++) {
+            u[j].resize(nv_gs);
+            cudaMemcpy(u[j].data(), grid->uchar_h[i][j], sizeof(float) * nv_gs, cudaMemcpyDeviceToHost);
+        }
+
+        // Convert GS order to lexicographic order
+        Eigen::Matrix<float, -1, 1> u_lexi(nv_lexi * 3);
+        u_lexi.fill(0);
+        for (int k = 0; k < nv_gs; k++) {
+            if (vflags[k].is_fiction() || vflags[k].is_period_padding()) continue;
+            int lexid = grid->vgsid2lexid_h(k, true);  // true = remove periodic DOF
+            u_lexi[lexid * 3 + 0] = u[0][k];
+            u_lexi[lexid * 3 + 1] = u[1][k];
+            u_lexi[lexid * 3 + 2] = u[2][k];
+        }
+
+        // Write to binary file
+        char filename[256];
+        sprintf(filename, "%s_disp_%d.bin", basepath.c_str(), i);
+        std::ofstream ofs(filename, std::ios::binary);
+        ofs.write((const char*)u_lexi.data(), u_lexi.size() * sizeof(float));
+        ofs.close();
+
+        // printf("Exported displacement field %d to %s (%d vertices)\n", i, filename, nv_lexi);
+    }
+}
 
 
 template<typename CH>
@@ -400,6 +447,9 @@ void calculateMechenicalProperty(cfg::HomoConfig config, const std::string& file
 	auto Ch = genCH(hom, rho);
 	Ch.eval();
 
+	// Export displacement fields
+	exportDisplacementFields(hom.getGrid(), outpath);
+
 	std::ofstream file_out(outpath);
 	for (int i = 0; i < 6; i++) {
 		for (int j = 0; j < 6; j++) {
@@ -422,6 +472,9 @@ void calculateMechenicalProperty_vdb(cfg::HomoConfig config, const std::string& 
 	Homogenization hom(config);
 	auto Ch = genCH(hom, rho);
 	Ch.eval();
+
+	// Export displacement fields
+	exportDisplacementFields(hom.getGrid(), outpath);
 
 	std::ofstream file_out(outpath);
 	for (int i = 0; i < 6; i++) {
